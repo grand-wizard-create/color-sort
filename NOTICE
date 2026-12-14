@@ -1,0 +1,10 @@
+Color Sort
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+modules/calibration.py, modules/effects.py and modules/frames.py are copied from Tell It, and modules/arms.py
+is Tell It's, cut down to the SO-101 (Tell It is our own app, Apache-2.0; each file says so at its top).
+
+Workflow ideas from Unitree RobotSkills (Apache-2.0), https://github.com/unitreerobotics/unitree_robotskills
+(skills/r17a-marker-sort, commit 8385ad7). No code, text, calibration data or measured values were copied.
+Not affiliated with or endorsed by Unitree.

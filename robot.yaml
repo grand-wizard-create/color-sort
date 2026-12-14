@@ -1,0 +1,11 @@
+rate_hz: 30
+robot:
+  type: hf_so101_follower
+  isolate: true
+  kwargs: {use_default_calibration: true}
+devices:
+  - name: front
+    type: camera
+    required: false
+    description: on a stand in front of the arm, looking at the desk, blocks and cups (needed to sort, not to rehearse)
+    kwargs: {resolution: [1280, 720]}
