@@ -10,8 +10,10 @@ follower, and the model is the SDK's stand-in OpenRouter on 127.0.0.1
 
 The camera model, the drawn desk and the tag drawing follow Tell It's tests (``tests/fakes.py``, our own app).
 
-Run with the engine's Python, from the app folder: ``"$MR/.venv/bin/python" -m pytest tests -q``. That Python
-needs OpenCV (the engine's ``camera`` extra), as the app itself does for its camera and its calibration.
+Run from the app folder with a Python that has the engine and OpenCV (the engine's ``camera`` extra), as the
+app itself needs for its calibration: ``"$PY" -m pytest tests -q``. The engine's own locked venv
+(``$MR/.venv``) has no OpenCV, so it can't run these tests. On 2026-12-14 they ran in a separate venv with
+the engine checkout on its path and opencv-python-headless 4.13 added (not pinned by the engine's lock).
 """
 
 from __future__ import annotations
@@ -197,14 +199,21 @@ class Thing:
     in_cup: str | None = None
     slippery: int = 0                   # this many grasps close on nothing
     lands_at: tuple[float, float] | None = None     # let go anywhere, it lands here (it fell on the way)
+    size_mm: float | None = None        # a block of another size (each way)
 
     @property
     def height(self) -> float:
-        return BLOCK_MM if self.kind == "block" else CUP_MM
+        return (self.size_mm or BLOCK_MM) if self.kind == "block" else CUP_MM
 
     @property
     def width(self) -> float:
-        return BLOCK_MM if self.kind == "block" else CUP_WIDE_MM
+        return (self.size_mm or BLOCK_MM) if self.kind == "block" else CUP_WIDE_MM
+
+    def front(self, camera: Any) -> tuple[float, float]:
+        """The point of its side nearest the camera, on the desk's plane (where a cup's label is)."""
+        c = camera.centre_mm()
+        d = math.hypot(c[0] - self.x, c[1] - self.y)
+        return (self.x + (c[0] - self.x) / d * self.width / 2.0, self.y + (c[1] - self.y) / d * self.width / 2.0)
 
     def corners(self) -> np.ndarray:
         h, w = self.height, self.width / 2.0
@@ -242,8 +251,8 @@ class Desk:
                 self._let_go(self.held)
             return
         if closing:
-            for t in self.blocks():
-                if math.hypot(t.x - x, t.y - y) < 20.0 and z < t.height + 15.0:
+            for t in self.blocks():     # the tip must close at least 5 mm below the block's top
+                if math.hypot(t.x - x, t.y - y) < 20.0 and z < t.z + t.height - 5.0:
                     if t.slippery > 0:
                         t.slippery -= 1
                         return
@@ -272,7 +281,7 @@ class Desk:
             hull = cv2.convexHull(pts.astype(np.float32)).astype(np.int32)
             cv2.fillConvexPoly(frame, hull, COLORS[t.color] if t.kind == "block" else (200, 200, 200))
             if t.kind == "cup":                     # the label: a patch of the cup's colour on its front
-                label = camera.project(np.array([[t.x, t.y, t.height * 0.5]]))[0]
+                label = camera.project(np.array([[*t.front(camera), t.height * 0.5]]))[0]
                 cv2.circle(frame, (int(label[0]), int(label[1])), 6, COLORS[t.color], -1)
         if self.tag_on_gripper and self.tip_mm is not None:
             draw_tag(frame, camera, self.tip_mm)
@@ -449,15 +458,19 @@ def _object_of(body: dict[str, Any]) -> str:
 
 class DeskModel:
     """A stand-in policy that answers as a good vision model would, from the drawn desk: ``detect`` gives a box
-    round each block on the desk, ``point`` gives a cup's label (or, in a crop, its middle), and a decision names
-    the colour in the middle of the picture it is sent (``none`` for a colour with no cup). ``rule`` (a colour)
-    makes every other colour ``none``. ``cost`` is each answer's ``usage.cost``."""
+    round each block on the desk, ``point`` gives the middle of a cup's opening (its rim's centre; asked for the
+    label, it gives the label on the cup's front), or, in a crop, its middle, and a decision names the colour in
+    the middle of the picture it is sent (``none`` for a colour with no cup). ``rule`` (a colour) makes every
+    other colour ``none``. ``cost`` is each answer's ``usage.cost``. ``misses`` makes the detector miss blocks:
+    ``{detect call number (from 1): colours it leaves out}``, as a real detector now and then does."""
 
     def __init__(self, desk: Desk, camera: Any, *, cost: float = 0.0004) -> None:
         self.desk = desk
         self.camera = camera
         self.cost = cost
         self.rule: str | None = None
+        self.misses: dict[int, set[str]] = {}
+        self.detects = 0
 
     def __call__(self, call: Any) -> Any:
         from monorobot.sdk.testing.openrouter import Reply
@@ -467,12 +480,16 @@ class DeskModel:
             what = _object_of(body)
             image = _image_of(body)
             if what == "small block":
-                return Reply.json({"objects": [self._box(t) for t in self.desk.blocks()]}, model=call.model,
-                                  cost=self.cost)
-            if what.startswith("the cup with the "):
-                color = what.split()[4]
+                self.detects += 1
+                left_out = self.misses.get(self.detects, set())
+                return Reply.json({"objects": [self._box(t) for t in self.desk.blocks() if t.color not in left_out]},
+                                  model=call.model, cost=self.cost)
+            if "cup with the " in what:
+                color = what.split("cup with the ", 1)[1].split()[0]
                 cup = next((t for t in self.desk.cups() if t.color == color), None)
-                points = [] if cup is None else [self._point((cup.x, cup.y, CUP_MM * 0.5))]
+                spot = None if cup is None else (
+                    (cup.x, cup.y, cup.height) if "opening" in what else (*cup.front(self.camera), cup.height * 0.5))
+                points = [] if spot is None else [self._point(spot)]
                 return Reply.json({"points": points}, model=call.model, cost=self.cost)
             if what == "the block" and image is not None:
                 return Reply.json({"points": [{"x": 0.5, "y": 0.5}]}, model=call.model, cost=self.cost)

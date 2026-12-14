@@ -12,7 +12,8 @@ calibration path, which has not run on a real SO-101 either. See "What was teste
 ## What it does, honestly
 
 1. **Look.** Once the arm is still and out of the camera's view, it takes one picture with the front camera.
-   A vision model (via OpenRouter) points at each cup by its label colour, and finds the blocks. The
+   A vision model (via OpenRouter) points at the middle of each cup's opening (the cup named by its label
+   colour), and finds the blocks. The
    calibration (see "Set it up") turns each pixel into a point on the desk. A block outside the work area
    is left out and the report says so; up to 12 blocks are taken per sort.
 2. **Decide.** For each block, one multiple-choice question to a model, on a picture cut around that block:
@@ -23,13 +24,17 @@ calibration path, which has not run on a real SO-101 either. See "What was teste
    the desk. All of this motion is computed by the app and checked by the SDK's SO-101 planner before
    anything moves.
 4. **Check.** After every pick the gripper must be holding something. After every drop the app looks again
-   and counts a block as sorted only when it is gone from where it was on the desk and no block has shown up
-   anywhere else (one that did may have fallen out of the gripper: it is not counted, and not tried again).
-   A block that fails gets one more try, from where it is seen now. When the same failure comes twice in a row, the app changes
-   approach: from then on it locates each block by asking the model to point at it in a close picture,
-   instead of using the middle of its box. When the same failure comes twice again after that, the sort
-   stops. Any failed check stops the whole sort: no fresh picture, a model call that fails or would pass the
-   budget, more blocks on the desk than before, a cup it can't see or reach, or a move the arm refuses.
+   and counts a block as sorted only when it is gone from where it was on the desk, no block has shown up
+   anywhere else, and no more is seen beside its cup than before. A block that showed up elsewhere may have
+   fallen out of the gripper, and one beside its cup bounced off the rim: neither is counted, nor tried
+   again. A detector misses a small block now and then, so a look with a surprise in it (a block missing,
+   one more, one beside a cup) is checked with a second look before anything is decided; a block missed in
+   two looks in a row is left out of the sort. A block that fails gets one more try, from where it is seen
+   now. When the same failure comes twice in a row, the app changes approach: from then on it locates each
+   block by asking the model to point at it in a close picture, instead of using the middle of its box. When
+   the same failure comes twice again after that, the sort stops. Any failed check stops the whole sort: no
+   fresh picture, a model call that fails or would pass the budget, more blocks on the desk than can be
+   there (seen in two looks), a cup it can't see or reach, or a move the arm refuses.
 5. **Report.** "Sorted 5 of 7 blocks", then each block not sorted and why. The total is the number of blocks
    found in the first look and never changes. The report, with the first picture, is saved in the app's data
    folder under `runs/<date-time>/` (`report.json` and `first.jpg`).
@@ -48,7 +53,9 @@ camera in front can't see inside the cups.
 
 ## What was tested
 
-All on a Mac, on 2026-12-14, with no camera, no microphone, no real robot and no real model:
+All on a Mac, on 2026-12-14, with no camera, no microphone, no real robot and no real model. The tests ran
+in a separate Python environment with the engine and OpenCV 4.13 (headless) added, not in the engine's own
+locked environment, which has no OpenCV:
 
 - Picks over the whole work area (every point of a 2 cm grid), drops over every place a cup may be (a 2 cm
   grid), letting go after an empty grasp, the look pose, the 12 calibration positions and the rehearsal
@@ -56,11 +63,13 @@ All on a Mac, on 2026-12-14, with no camera, no microphone, no real robot and no
 - Whole sorts on a recording stand-in arm that moves blocks the way a gripper would, with a desk drawn by a
   simulated front camera, against the SDK's stand-in OpenRouter server answering from that desk: every
   block into its cup, a block with no cup (`none`), a rule, a grasp that slips and is tried once more, a
-  block that falls on the way and lands on the desk, the
-  change of approach after two identical failures, the stop after two more, the budget refusing a call
-  before it is sent, the run budget, Stop during a model call, a typed `stop` during a model call and while
-  holding a block, a missing cup, more blocks appearing, a camera that stops, a model that is down, and a
-  block outside the work area.
+  block that falls on the way and lands on the desk, beside its cup or outside the work area, a detector
+  that misses a block once (and twice in a row), a 2 cm block the grasp misses, the change of approach after
+  two identical failures, the stop after two more, the budget refusing a call before it is sent, the run
+  budget, Stop during a model call, a typed `stop` during a model call, while lifting a block and while
+  carrying it, a missing cup, more blocks appearing, a camera that stops, a model that is down, and a block
+  outside the work area. The stand-in points at the middle of each cup's opening exactly; a real model's
+  point is not measured.
 - Tell It's calibration dance, run by this app on the drawn desk with the tag drawn on the gripper.
 - Reading the messages, the settings, the model's boxes and choices, and the report's counts.
 - Every target the app sends stays inside the arm's limits and the SDK's own safety check.
@@ -70,9 +79,10 @@ All on a Mac, on 2026-12-14, with no camera, no microphone, no real robot and no
 ## What you need
 
 - An SO-101 follower arm, and a camera on a stand in front of it looking at the desk.
-- 8 to 12 toy blocks, 2 to 4 cm each way, in 3 or 4 colours. Solid, light blocks; not markers or pens.
-- 2 to 4 cups, at most 6 cm tall and about 7 cm across, each with a label of one colour (a sticker or a
-  piece of coloured paper) on the side facing the camera.
+- 8 to 12 toy blocks, 3 to 4 cm each way, in 3 or 4 colours. Solid, light blocks; not markers or pens. The
+  tip closes 2 cm above the desk, so 2 cm blocks are expected to fail (the grasp is not measured yet).
+- 2 to 4 cups, 4 to 6 cm tall and about 7 cm across, open at the top, each with a label of one colour (a
+  sticker or a piece of coloured paper) on the side facing the camera.
 - The calibration tag: `print-this-tag.png` from the app's data folder, printed at 100% (25 mm), taped flat
   on the gripper, facing the camera, for the calibration only.
 - An OpenRouter key with a credit limit on it (a few dollars is plenty).
@@ -118,7 +128,8 @@ Type in the box in Robot App Store's Run view and press Enter. From a terminal, 
 
 - `sort`: sort every block it finds.
 - `sort, only blue`, `only red and green`, `leave the yellow ones`: a sort with a rule (at most 100
-  characters). Any message that isn't one of the words below starts a sort with that message as its rule.
+  characters). A rule starts with `sort`, `only`, `leave`, `skip` or `just`; any other message (a question,
+  say) moves nothing, and the run log says what to type.
 - `stop`, `wait` or `halt`: the sort ends now; a model call in flight is dropped, a block in the gripper is
   let go where the arm is, and the arm goes back to its look pose.
 - `calibrate`: calibrate again (after moving the camera).
@@ -141,7 +152,8 @@ run log says so).
 Our estimate from OpenRouter's list prices, not measured. The models are the SDK's defaults: Moondream to
 point and find (Claude Sonnet if it fails) and a small decision model for each block's cup (Claude Haiku if
 it fails). A sort of 12 blocks makes about 30 model calls: one per cup, one look at the start, one question
-per block and one look after each drop. That is about 1 to 2 cents, and under $0.15 even if every look fell
+per block and one look after each drop (more with retries, second looks and the changed approach, up to
+about 60). Without retries that is about 1 to 2 cents, and under $0.15 even if every look fell
 back to Sonnet. Each sort stops at $0.50 (a call that could pass it is not sent, and the sort stops), each
 run at $2.00, and the key's own credit limit caps everything across runs.
 
@@ -173,6 +185,12 @@ run at $2.00, and the key's own credit limit caps everything across runs.
   block left the desk, not which cup it is in.
 - The block's position comes from the middle of the box the model draws around it, read at 1.5 cm above
   the desk; a box that is off moves the grasp. The calibration accepts up to 10 mm of error.
+- The drop point comes from the model pointing at the middle of each cup's opening, read 5 cm above the
+  desk. A cup of another height, or a point on the label or the rim, moves the drop by up to about 1 to 3
+  cm, and the block may hit the rim. Where a real model points, and so the drop point, is not measured.
+- A block the detector misses on the look right after its drop looks gone, and is counted as sorted. A
+  block that lands beside a cup is caught only if it is seen within 5 cm of the cup's middle, or elsewhere
+  on the desk.
 - Blocks touching each other, stacked, or lying against a cup may be found as one, or grasped badly.
 - It never looks inside a cup, and never takes a block back out.
 - One camera pose and one gripper were assumed. Tell It's grasp height (2 cm) and opening are not measured

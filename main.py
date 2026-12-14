@@ -1,14 +1,14 @@
 """Color Sort: the SO-101 sorts toy blocks into cups by the colour on each cup's label.
 
-You put 2 to 12 blocks (2 to 4 cm) on the desk in front of the arm, and 2 to 4 cups (at most 6 cm tall),
+You put 2 to 12 blocks (3 to 4 cm) on the desk in front of the arm, and 2 to 4 cups (4 to 6 cm tall),
 each with a colour label, inside the work area. Then you type ``sort`` (or a rule, such as ``only blue``).
 
 One sort, step by step, with a check between every two steps:
 
 1. Look: one front-camera picture, taken once the arm is still and out of view. A vision model points at
-   each cup by its label colour, and finds the blocks (``detect("small block")``). The calibration turns
-   each pixel into table millimetres; a block outside the work area is left out, and said so, and a cup
-   outside it stops the sort before anything moves.
+   the middle of each cup's opening (the cup named by its label colour), and finds the blocks
+   (``detect("small block")``). The calibration turns each pixel into table millimetres; a block outside the
+   work area is left out, and said so, and a cup outside it stops the sort before anything moves.
 2. Decide: one choice question per block, on a picture cut around that block: which cup's colour, or
    ``none``. With a rule, the rule goes into the question. This is the only thing a model chooses for a
    block: a cup or none. It never chooses a position, a speed or a move.
@@ -16,9 +16,11 @@ One sort, step by step, with a check between every two steps:
    lets it go 100 mm over the matching cup. All motion is computed here and checked by the SDK's SO-101
    planner before anything moves (``modules/arms.py``, from Tell It).
 4. Check: after every pick the gripper must be holding something; after every drop the app looks again and
-   counts a block as sorted only when it is gone from where it was on the desk and no block showed up
-   anywhere else (it may have fallen: not counted, not tried again). A block that fails gets
-   one more try from where it is seen now. When the same failure comes twice in a row, the app changes
+   counts a block as sorted only when it is gone from where it was on the desk, no block showed up anywhere
+   else (it may have fallen: not counted, not tried again) and no more is seen beside its cup than before (it
+   landed beside the cup). A look that shows a surprise (a block missing, one more, one beside a cup) is
+   checked with a second look before anything is decided. A block that fails gets one more try from where
+   it is seen now. When the same failure comes twice in a row, the app changes
    approach: it then locates each block by pointing at it in a close crop, not by its box. When the same
    failure comes twice again after that, the whole sort stops. Any failed check (no fresh picture, a model
    call that fails or would pass the budget, more blocks than before, a refused move) stops the whole sort.
@@ -68,10 +70,12 @@ TAG_FILE = "print-this-tag.png"
 
 # ---- the props (millimetres)
 
-BLOCK_SIZE = "small"                # Tell It's small thing: the tip closes 20 mm above the table
+BLOCK_SIZE = "small"                # Tell It's small thing: the tip closes 20 mm above the table (3-4 cm blocks)
 BLOCK_MID_MM = 15.0                 # a block's box middle is read at this height: the middle of a 3 cm block
-CUP_MID_MM = 30.0                   # a cup's point is read at this height: half of a 6 cm cup
-CUP_CLEAR_MM = 50.0                 # a "block" found this close to a cup's middle is the cup itself, or in it
+CUP_TOP_MM = 50.0                   # a cup's opening is read at this height: the middle of 4 to 6 cm cups
+CUP_CLEAR_MM = 50.0                 # a "block" found this close to a cup's middle may be the cup itself: it is
+                                    # counted per cup, not tracked; one more there after a drop landed beside it
+OUTSIDE = "outside"                 # blocks seen outside the work area are counted under this name
 CUP_MARGIN_MM = 0.0                 # a cup may be nearer the work area's edge than a block (its 20 mm), but inside it
 MIN_CUP_GAP_MM = 60.0               # two cups found closer than this are one cup found twice
 MATCH_MM = 35.0                     # the same block, seen again, is at most this far from where it was
@@ -82,7 +86,7 @@ HELD_MIN_OPENING = 0.05             # after closing, an opening at least this wi
 # ---- the model
 
 DETECT_WHAT = "small block"
-CUP_WHAT = "the cup with the {color} label"
+CUP_WHAT = "the middle of the opening of the cup with the {color} label"
 POINT_WHAT = "the block"
 QUESTION = "cup"
 NONE = "none"
@@ -97,6 +101,7 @@ CROP_MARGIN = 0.5                   # a block's crop: its box and half its size 
 CROP_MIN_PX = 48
 
 STOP_WORDS = frozenset({"stop", "halt", "wait"})
+RULE_WORDS = frozenset({"only", "leave", "skip", "just"})    # a message starting with one of these is a sort's rule
 
 # ---- the rehearsal: demo spots around the arm's turning axis (radius mm, angle degrees; positive is the arm's
 # left), checked by the planner at start. No blocks or cups are needed: the gripper closes on nothing.
@@ -140,9 +145,11 @@ def one_line(text: Any, limit: int) -> str:
 
 
 def parse_message(text: str) -> tuple[str, str]:
-    """``(what, rule)``: ``("stop", "")``, ``("calibrate", "")``, ``("sort", rule)`` or ``("", "")`` for nothing.
+    """``(what, rule)``: ``("stop", "")``, ``("calibrate", "")``, ``("sort", rule)``, ``("help", "")`` for a
+    message that is none of these, or ``("", "")`` for nothing.
 
-    Any other message starts a sort; the words after a leading "sort" (or the whole message) are its rule."""
+    A sort starts only on a leading "sort" (the words after it are its rule) or a rule that starts with "only",
+    "leave", "skip" or "just" (the whole message is the rule): a question never moves the arm."""
     words = one_line(text, 400)
     low = words.lower().strip(" .!")
     if not low:
@@ -151,11 +158,13 @@ def parse_message(text: str) -> tuple[str, str]:
         return "stop", ""
     if low == "calibrate":
         return "calibrate", ""
-    rule = words
-    if low.split()[0].strip(",.:;!") == "sort":
+    first = low.split()[0].strip(",.:;!")
+    if first == "sort":
         rule = words.split(None, 1)[1] if len(words.split(None, 1)) > 1 else ""
-        rule = rule.lstrip(" ,.:;-")
-    return "sort", one_line(rule, MAX_RULE_CHARS)
+        return "sort", one_line(rule.lstrip(" ,.:;-"), MAX_RULE_CHARS)
+    if first in RULE_WORDS:
+        return "sort", one_line(words, MAX_RULE_CHARS)
+    return "help", ""
 
 
 def instructions_for(bins: Sequence[str], rule: str) -> str:
@@ -324,6 +333,7 @@ class Item:
     tries: int = 0
     failures: list[str] = field(default_factory=list)
     lost: bool = False                  # no longer seen where it was
+    misses: int = 0                     # looks in a row it was not seen in; lost after two (a detector misses some)
 
     @property
     def on_desk(self) -> bool:
@@ -344,8 +354,8 @@ class SortRun:
     approach: str = "box"
     last_failure: str | None = None
     same_failures: int = 0
-    seen_on_desk: int = 0               # blocks inside the work area at the last look
     untracked_seen: int = 0             # of those, how many are no block of this sort's (over the 12, say)
+    near_cups: dict[str, int] = field(default_factory=dict)     # "blocks" seen near each cup, at most so far
     outcome: str = ""
     stopped_why: str = ""
     spent_usd: float = 0.0
@@ -435,6 +445,7 @@ class ColorSort(App):
         self.reports: list[SortRun] = []
         self.current: SortRun | None = None
         self.holding = False
+        self._label = ""
         self.models: Any = None
         self.frames: FrameKeeper | None = None
         self.cal: calibration.Calibration | None = None
@@ -459,6 +470,12 @@ class ColorSort(App):
             if camera is None:
                 raise RuntimeError(f"Color Sort needs its front camera ({CAMERA}): pick one for the arm in My robots, "
                                    "or turn on the rehearse setting to run the motion only.")
+            try:
+                import cv2  # noqa: F401  (the calibration's tag finder)
+            except ImportError:
+                raise RuntimeError("Color Sort needs OpenCV for its camera calibration. Install monorobot with its "
+                                   "camera extra (pip install 'monorobot[camera]'), or turn on the rehearse setting "
+                                   "to run the motion only.") from None
             self.frames = FrameKeeper(camera, self.now)
             self.models = self.make_models()
             self.cal_path = self.data_dir / f"calibration-{SO101}.json"
@@ -537,6 +554,8 @@ class ColorSort(App):
                 return
             self.queue.append(("calibrate", ""))
             log.info("Calibration asked for.")
+        elif what == "help":
+            log.info('Type "sort" to start, or a rule such as "only blue"; "stop" stops; "calibrate" calibrates.')
         elif what == "sort":
             self.queue = deque(item for item in self.queue if item[0] != "sort")
             self.queue.append(("sort", rule))
@@ -592,7 +611,9 @@ class ColorSort(App):
         if tick is None:
             self._motion = None
             self.still_since = self.now()
+            self._grip_label("")
             return
+        self._grip_label(tick.label)
         if tick.say:
             log.info("%s", tick.say)
         if not tick.send:
@@ -606,6 +627,15 @@ class ColorSort(App):
             if self.current is not None:
                 self.current.stopped_why = "the arm refused a move"
             self._end_job("stopped: arm refused")
+
+    def _grip_label(self, label: str) -> None:
+        """``holding``: from the moment the gripper starts closing on a block until it has let go (the label after
+        "letting go"), whatever the job is doing in between."""
+        if label != self._label and self._label == "letting go":
+            self.holding = False
+        if label == "closing":
+            self.holding = True
+        self._label = label
 
     # ---- model calls and pictures, inside a job
 
@@ -624,10 +654,13 @@ class ColorSort(App):
                                    f"{money(self.settings.sort_budget_usd)}, so it was not sent") from None
             raise ChainStopped("model error", f"the model call ({what}) failed: {first_line(exc)}") from None
 
-    def _picture(self) -> Generator[Any, Any, np.ndarray]:
-        """A fresh picture, first seen once the arm has been still for ``SETTLE_S``."""
+    def _picture(self, *, fresh: bool = False) -> Generator[Any, Any, np.ndarray]:
+        """A fresh picture, first seen once the arm has been still for ``SETTLE_S`` (and, with ``fresh``, a new
+        one, first seen after now)."""
         assert self.frames is not None and self.cal is not None
         not_before = self.still_since + SETTLE_S
+        if fresh:
+            not_before = max(not_before, self.now() + 1e-6)
         deadline = max(self.now(), not_before) + PICTURE_WAIT_S
         while True:
             frame = self.frames.newest(not_before=not_before)
@@ -651,7 +684,7 @@ class ColorSort(App):
             if not points:
                 raise ChainStopped("cups", f"I can't see {what}")
             px = (float(points[0].x) * frame.shape[1], float(points[0].y) * frame.shape[0])
-            xy = self.cal.to_table(px[0], px[1], CUP_MID_MM)
+            xy = self.cal.to_table(px[0], px[1], CUP_TOP_MM)
             if xy is None or self.cal.area.depth_mm(xy) < CUP_MARGIN_MM:
                 raise ChainStopped("cups", f"{what} is outside where I can work")
             xy = (round(xy[0], 1), round(xy[1], 1))
@@ -664,28 +697,34 @@ class ColorSort(App):
             run.note(f"The {color} cup is at {xy[0]:.0f}, {xy[1]:.0f} mm.")
 
     def _blocks(self, run: SortRun, frame: np.ndarray, *, first: bool) -> Generator[
-            Any, Any, list[tuple[tuple[float, float, float, float], tuple[float, float]]]]:
+            Any, Any, tuple[list[tuple[tuple[float, float, float, float], tuple[float, float]]], dict[str, int]]]:
         """The blocks on the desk: ``(box pixels, table point)``, left to right in the picture; only those inside
-        the work area and away from the cups. On the first look, what is left out is noted."""
+        the work area and away from the cups. On the first look, what is left out is noted. Also how many were
+        found near each cup (the cup itself, or a block beside it) and outside the work area: ``{cup colour or
+        OUTSIDE: count}``."""
         assert self.cal is not None
         answer = yield from self._ask("detect", frame, DETECT_WHAT, what="find the blocks")
         out = []
+        near: dict[str, int] = {cup.color: 0 for cup in run.cups} | {OUTSIDE: 0}
         for box in list(getattr(answer, "boxes", []) or []):
             px = box_pixels(frame.shape, box)
             if px is None:
                 continue
             centre = ((px[0] + px[2]) / 2.0, (px[1] + px[3]) / 2.0)
             xy = self.cal.to_table(centre[0], centre[1], BLOCK_MID_MM)
+            close = [cup for cup in run.cups if xy is not None and math.dist(cup.xy_mm, xy) < CUP_CLEAR_MM]
+            if close:
+                near[min(close, key=lambda cup: math.dist(cup.xy_mm, xy)).color] += 1
+                continue
             if xy is None or not self.cal.area.contains(xy):
+                near[OUTSIDE] += 1
                 if first:
                     run.left_out.append(f"a block at pixel {centre[0]:.0f}, {centre[1]:.0f} is outside where "
                                         "I can work")
                 continue
-            if any(math.dist(cup.xy_mm, xy) < CUP_CLEAR_MM for cup in run.cups):
-                continue
             out.append((px, (round(xy[0], 1), round(xy[1], 1))))
         out.sort(key=lambda b: (b[0][0] + b[0][2]) / 2.0)
-        return out
+        return out, near
 
     def _decide(self, run: SortRun, frame: np.ndarray, item: Item) -> Generator[Any, Any, None]:
         from monorobot.sdk.models import Question
@@ -751,11 +790,11 @@ class ColorSort(App):
         frame = yield from self._picture()
         self._save_picture(run, "first", frame)
         yield from self._find_cups(run, frame)
-        found = yield from self._blocks(run, frame, first=True)
+        found, near = yield from self._blocks(run, frame, first=True)
+        run.near_cups = dict(near)
         for _px, xy in found[MAX_BLOCKS:]:
             run.left_out.append(f"a block at {xy[0]:.0f}, {xy[1]:.0f} mm, over the {MAX_BLOCKS} a sort takes")
         run.items = [Item(n, px, xy) for n, (px, xy) in enumerate(found[:MAX_BLOCKS], start=1)]
-        run.seen_on_desk = len(found)
         run.untracked_seen = len(found) - len(run.items)
         run.note(f"Found {len(run.items)} block{'' if len(run.items) == 1 else 's'} to sort"
                  + (f" and left out {len(run.left_out)}" if run.left_out else "") + ".")
@@ -792,14 +831,13 @@ class ColorSort(App):
                 failure = "the gripper closed on nothing"
                 yield Move(self.arm.plan_let_go(self._at, self._grip), "letting go")
             else:
-                self.holding = True
                 yield Move(place, f"drop block {item.number}")
-                self.holding = False
-            # Look again: count it only once it is gone from the desk.
-            frame = yield from self._picture()
-            still_there, appeared = yield from self._recheck(run, frame, item)
+            # Look again: count it only once it is gone from the desk, and not beside the cup.
+            still_there, beside, appeared = yield from self._recheck(run, item, cup)
             if failure is None and still_there:
                 failure = "it was still on the desk after the drop"
+            elif failure is None and beside:
+                failure = f"it landed beside the {cup.color} cup, not in it"
             elif failure is None and appeared:
                 failure = "a block showed up elsewhere on the desk, so it may have fallen out of the gripper"
             if failure is None:
@@ -812,36 +850,70 @@ class ColorSort(App):
             self._count_failure(run, failure)
             if not still_there:
                 item.status, item.lost = "unsorted", True
-                item.why = failure if appeared else "it was no longer where it was at the next look"
+                item.why = failure if (appeared or beside) else "it was no longer where it was at the next look"
                 return
         item.status, item.why = "unsorted", f"{item.failures[-1]}, twice" if len(set(item.failures)) == 1 \
             else "; ".join(item.failures)
 
-    def _recheck(self, run: SortRun, frame: np.ndarray, item: Item) -> Generator[Any, Any, tuple[bool, bool]]:
-        """The look after a try: every block still on the desk matched to where it was. ``(still, appeared)``: whether
-        ``item`` is still where it was, and whether a block showed up where none was tracked. More blocks than at the
-        last look is a failed check."""
-        seen = yield from self._blocks(run, frame, first=False)
-        if len(seen) > run.seen_on_desk:
-            raise ChainStopped("more blocks", f"I see {len(seen)} blocks on the desk, more than the {run.seen_on_desk} "
-                               "at the last look; something changed that I didn't do")
-        run.seen_on_desk = len(seen)
-        tracked = [i for i in run.items if i.on_desk]
+    def _recheck(self, run: SortRun, item: Item, cup: Cup) -> Generator[Any, Any, tuple[bool, bool, bool]]:
+        """The look after a try: every block still on the desk matched to where it was. ``(still, beside,
+        appeared)``: whether ``item`` is still where it was, whether one more "block" is now seen near ``cup``
+        (it landed beside the cup), and whether a block showed up where none was tracked.
+
+        A detector misses a small block now and then, so one look never decides a surprise on its own: when a
+        block is missing, more blocks are seen than could be there, or one showed up, the app looks once more
+        (a new picture) and goes by that look. A block missed in two looks in a row is lost; more blocks than
+        before, seen twice, stops the sort."""
+        result = None
+        for look in (1, 2):
+            frame = yield from self._picture(fresh=look == 2)
+            seen, near = yield from self._blocks(run, frame, first=False)
+            result = self._compare(run, item, cup, seen, near)
+            if not result["surprise"]:
+                break
+            if look == 1:
+                run.note("That look didn't match what I expected; looking once more before deciding.")
+        assert result is not None
+        if result["more"]:
+            raise ChainStopped("more blocks", f"I see {result['count']} blocks on the desk, more than the "
+                               f"{result['bound']} that can be there; something changed that I didn't do")
+        for other in result["missed"]:
+            if other.misses >= 2 and other.status == "waiting":
+                other.lost = True
+                other.status, other.why = "unsorted", "it was no longer where it was at two later looks"
+                run.note(f"Block {other.number} is no longer where it was; it is left out of this sort.")
+        run.untracked_seen = max(run.untracked_seen, result["unmatched"])
+        for color, count in near.items():
+            run.near_cups[color] = max(run.near_cups.get(color, 0), count)
+        return result["still"], result["beside"], result["appeared"]
+
+    def _compare(self, run: SortRun, item: Item, cup: Cup,
+                 seen: list[tuple[tuple[float, float, float, float], tuple[float, float]]],
+                 near: dict[str, int]) -> dict[str, Any]:
+        """One look against what is tracked: moves each matched block to where it is seen, counts each missed
+        one's misses, and says what is surprising. Blocks already lost still match (they may be there), so they
+        never count as showing up."""
+        tracked = [i for i in run.items if i.status != "sorted"]
+        on_desk = [i for i in tracked if not i.lost]
+        bound = len(on_desk) + run.untracked_seen
         pairs = match([i.xy_mm for i in tracked], [xy for _, xy in seen])
-        still = False
+        still, missed = False, []
         for k, other in enumerate(tracked):
             if k in pairs:
                 other.box_px, other.xy_mm = seen[pairs[k]]
+                other.misses = 0
                 still = still or other is item
-            elif other is not item:
-                other.lost = True
-                if other.status == "waiting":
-                    other.status, other.why = "unsorted", "it was no longer where it was at a later look"
-                    run.note(f"Block {other.number} is no longer where it was; it is left out of this sort.")
+            elif other is not item and not other.lost:
+                other.misses += 1
+                missed.append(other)
         unmatched = len(seen) - len(pairs)
         appeared = unmatched > run.untracked_seen
-        run.untracked_seen = unmatched
-        return still, appeared
+        beside = near.get(cup.color, 0) > run.near_cups.get(cup.color, 0)
+        elsewhere = any(n > run.near_cups.get(c, 0) for c, n in near.items() if c != cup.color)
+        more = len(seen) > bound
+        return {"still": still, "beside": beside, "appeared": appeared or elsewhere, "more": more,
+                "missed": missed, "unmatched": unmatched, "count": len(seen), "bound": bound,
+                "surprise": bool(missed) or more or appeared or beside or elsewhere}
 
     def _count_failure(self, run: SortRun, failure: str) -> None:
         """Two identical failures in a row: change approach (point, not box); twice again after that: stop."""
@@ -954,7 +1026,7 @@ class ColorSort(App):
         log.info("Typed stop.")
         holding = self.holding
         self._end_job("stopped")
-        self.holding = False
+        self.holding, self._label = False, ""
         try:
             plan = self.arm.plan_let_go(self._at, self._grip) if holding else self.arm.plan_look(self._at, self._grip)
             self._start_motion(plan)

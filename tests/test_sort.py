@@ -33,6 +33,8 @@ from conftest import (  # noqa: E402
 )
 from monorobot.sdk.testing.openrouter import Reply, StandIn  # noqa: E402
 
+CUP = "the middle of the opening of the cup with the {color} label"
+
 
 @pytest.fixture
 def desk_model() -> DeskModel:
@@ -82,9 +84,8 @@ def test_a_sort_puts_each_block_in_its_cup(main: ModuleType, data_dir: Path, sta
         assert [t.color for t in desk.in_cup(color)] == [color]
     assert desk.blocks() == []
     # One look: three cups pointed at, one detect, three decisions; then one detect after each drop.
-    assert objects(standin) == ["the cup with the red label", "the cup with the blue label",
-                                "the cup with the green label", "small block", "small block", "small block",
-                                "small block"]
+    assert objects(standin) == [CUP.format(color="red"), CUP.format(color="blue"), CUP.format(color="green"),
+                                "small block", "small block", "small block", "small block"]
     assert len(standin.calls_to(DECISIONS)) == 3
     assert all(c.key_matched for c in standin.calls if c.path != "/api/v1/key")
     assert FAKE_KEY not in caplog.text
@@ -210,7 +211,7 @@ def test_a_sort_over_its_budget_stops_before_sending(main: ModuleType, data_dir:
         assert r.ask("sort") == "stopped: model budget"
     finally:
         r.close()
-    assert objects(standin) == ["the cup with the red label", "the cup with the blue label"]
+    assert objects(standin) == [CUP.format(color="red"), CUP.format(color="blue")]
     assert "budget" in report(data_dir)["stopped_why"]
     assert not any(label.startswith("to the thing") for label in r.arm.labels())
     assert "was not sent" in caplog.text
@@ -295,6 +296,37 @@ def test_a_typed_stop_while_holding_lets_go(main: ModuleType, data_dir: Path, st
         assert r.arm.labels()[-1] == "back to look"
         assert "letting go" in r.arm.labels()[-200:]
         assert_motion_ok(r.arm, 30.0)
+    finally:
+        r.close()
+
+
+@pytest.mark.parametrize("when", ["lifting", "between the pick and the drop"])
+def test_a_typed_stop_once_the_gripper_has_closed_lets_go(main: ModuleType, data_dir: Path, standin: StandIn,
+                                                           desk_model: DeskModel, when: str) -> None:
+    """The gripper is shut on the block from "closing" on: a stop while lifting, or on the tick after the pick
+    ends and before the drop starts, lets it go where the arm is, and the next sort starts with nothing held."""
+    r = make_rig(main, data_dir, standin, desk_model)
+    try:
+        r.inbox.say("sort")
+        if when == "lifting":
+            r.run(lambda rig: desk_model.desk.held is not None and rig.app._motion is not None
+                  and rig.app._motion.label == "lifting")
+        else:
+            r.run(lambda rig: desk_model.desk.held is not None and rig.app._motion is not None
+                  and rig.app._motion.label == "lifting")
+            r.run(lambda rig: rig.app._motion is None)
+        assert r.app.holding
+        sent = len(r.arm.targets)
+        r.inbox.say("stop")
+        r.run(lambda rig: rig.idle())
+        assert r.app.outcomes == ["stopped"] and not r.app.holding
+        assert desk_model.desk.held is None
+        after = r.arm.labels()[sent:]
+        assert after[0] == "letting go" and after[-1] == "back to look"
+        assert max(g for _m, _j, g, label in r.arm.targets[sent:] if label == "letting go") >= 0.5
+        assert_motion_ok(r.arm, 30.0)
+        assert r.ask("sort") == "done"
+        assert desk_model.desk.held is None
     finally:
         r.close()
 
@@ -448,3 +480,104 @@ def test_the_key_never_reaches_the_log(main: ModuleType, data_dir: Path, standin
         r.close()
     assert FAKE_KEY not in caplog.text
     assert all(c.headers.get("authorization") == "(blanked)" for c in standin.calls)
+
+
+# --------------------------------------------------------------------------- what the look after a drop must catch
+
+
+def test_a_block_that_lands_beside_its_cup_is_not_counted(main: ModuleType, data_dir: Path, standin: StandIn,
+                                                          desk_model: DeskModel) -> None:
+    """The blue block bounces off the rim and lands 45 mm from the cup's middle, where a block is taken for
+    part of the cup: one more "block" near the blue cup than before means it landed beside it, not in it."""
+    desk = desk_model.desk
+    cup = next(t for t in desk.cups() if t.color == "blue")
+    block = next(t for t in desk.blocks() if t.color == "blue")
+    block.lands_at = (cup.x - 45.0, cup.y)        # on the arm's side of the cup
+    r = make_rig(main, data_dir, standin, desk_model)
+    try:
+        assert r.ask("sort") == "done"
+    finally:
+        r.close()
+    rec = report(data_dir)
+    assert rec["total"] == 3 and rec["sorted"] == 2
+    blue = next(b for b in rec["blocks"] if b["cup"] == "blue")
+    assert blue["status"] == "unsorted" and blue["tries"] == 1 and "beside the blue cup" in blue["why"]
+    assert desk.in_cup("blue") == [] and block in desk.blocks()
+
+
+def test_a_block_that_lands_outside_the_work_area_is_not_counted(main: ModuleType, data_dir: Path,
+                                                                 standin: StandIn, desk_model: DeskModel) -> None:
+    desk_model.desk.things[0].lands_at = at_polar(330.0, -50.0)
+    r = make_rig(main, data_dir, standin, desk_model)
+    try:
+        assert r.ask("sort") == "done"
+    finally:
+        r.close()
+    rec = report(data_dir)
+    assert rec["total"] == 3 and rec["sorted"] == 2
+    red = next(b for b in rec["blocks"] if b["cup"] == "red")
+    assert red["status"] == "unsorted" and "may have fallen" in red["why"]
+
+
+def test_one_missed_detection_is_checked_with_a_second_look(main: ModuleType, data_dir: Path, standin: StandIn,
+                                                            desk_model: DeskModel,
+                                                            caplog: pytest.LogCaptureFixture) -> None:
+    """The detector misses the green block once, right after the first drop: a second look finds it, so it is
+    still sorted, and the block just dropped is not taken for one that fell."""
+    caplog.set_level(logging.INFO)
+    desk_model.misses = {2: {"green"}}
+    r = make_rig(main, data_dir, standin, desk_model)
+    try:
+        assert r.ask("sort") == "done"
+    finally:
+        r.close()
+    rec = report(data_dir)
+    assert rec["total"] == 3 and rec["sorted"] == 3, rec["blocks"]
+    assert "looking once more" in caplog.text
+    assert desk_model.desk.blocks() == []
+    assert objects(standin).count("small block") == 5     # the first look, one after each drop, one to check
+
+
+def test_a_detector_that_misses_one_block_now_and_then_stops_nothing(main: ModuleType, data_dir: Path,
+                                                                     standin: StandIn,
+                                                                     desk_model: DeskModel) -> None:
+    """Missed in one look, seen again in the next, every few looks: no block is lost and nothing stops."""
+    desk_model.misses = {2: {"green"}, 4: {"blue"}, 6: {"green"}}
+    r = make_rig(main, data_dir, standin, desk_model)
+    try:
+        assert r.ask("sort") == "done"
+    finally:
+        r.close()
+    assert report(data_dir)["sorted"] == 3
+
+
+def test_a_block_missed_in_two_looks_in_a_row_is_lost(main: ModuleType, data_dir: Path, standin: StandIn,
+                                                      desk_model: DeskModel) -> None:
+    """Gone from both looks after the first drop, the green block is left out (not tried); when it shows up again
+    at a later look, it is matched to where it was, so it is not taken for a block that fell."""
+    desk_model.misses = {2: {"green"}, 3: {"green"}}
+    r = make_rig(main, data_dir, standin, desk_model)
+    try:
+        assert r.ask("sort") == "done"
+    finally:
+        r.close()
+    rec = report(data_dir)
+    assert rec["total"] == 3 and rec["sorted"] == 2
+    green = next(b for b in rec["blocks"] if b["cup"] == "green")
+    assert green["status"] == "unsorted" and green["tries"] == 0 and "two later looks" in green["why"]
+    assert [t.color for t in desk_model.desk.blocks()] == ["green"]
+
+
+def test_a_block_too_small_for_the_grasp_height_is_not_held(main: ModuleType, data_dir: Path, standin: StandIn,
+                                                            desk_model: DeskModel) -> None:
+    """The tip closes 20 mm above the desk: on a 2 cm block that is its top edge, so the grasp holds nothing (the
+    README asks for 3 to 4 cm blocks)."""
+    desk_model.desk.things[0].size_mm = 20.0
+    r = make_rig(main, data_dir, standin, desk_model)
+    try:
+        assert r.ask("sort") == "done"
+    finally:
+        r.close()
+    rec = report(data_dir)
+    small = next(b for b in rec["blocks"] if b["cup"] == "red")
+    assert small["status"] == "unsorted" and small["failures"] == ["the gripper closed on nothing"] * 2
